@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Embr × Foundry — Multi-Agent</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#232a31; --fg:#e8eef5; --muted:#8a96a3; --accent:#6aa9ff; --plan:#1a2a3a; --exec:#1f2a1c; --rev:#2a1f33; --warn:#3a2a1c; --ship:#1c3a2a; }
+    body { margin:0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); color: var(--fg); font-size:0.88rem; }
+    header { padding:14px 20px; border-bottom:1px solid var(--border); display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; }
+    header h1 { font-size:1.05rem; margin:0; font-weight:600; font-family: ui-sans-serif, system-ui, sans-serif; }
+    header .meta { color: var(--muted); font-size:0.78rem; }
+    main { max-width:980px; margin:0 auto; padding:16px; }
+    form { display:flex; gap:8px; margin-bottom:14px; }
+    input[type=text] { flex:1; background:var(--panel); color:var(--fg); border:1px solid var(--border); padding:10px 12px; border-radius:6px; font-size:0.92rem; font-family:inherit; }
+    input[type=number] { width:70px; background:var(--panel); color:var(--fg); border:1px solid var(--border); padding:10px 8px; border-radius:6px; }
+    input:focus { outline:none; border-color: var(--accent); }
+    button { background:var(--panel); color:var(--fg); border:1px solid var(--border); padding:8px 14px; border-radius:6px; cursor:pointer; font-size:0.85rem; font-family:inherit; }
+    button:hover { border-color: var(--accent); }
+    button:disabled { opacity:0.5; cursor:wait; }
+    #trace { display:flex; flex-direction:column; gap:10px; }
+    .iter { border:1px solid var(--border); border-radius:8px; padding:10px 12px; background:var(--panel); }
+    .iter h2 { margin:0 0 8px; font-size:0.9rem; color:var(--muted); font-weight:600; font-family: ui-sans-serif, system-ui, sans-serif; }
+    .block { padding:8px 10px; border-radius:6px; margin:6px 0; border:1px solid var(--border); white-space:pre-wrap; word-break:break-word; }
+    .block.plan { background:var(--plan); }
+    .block.exec { background:var(--exec); color:#cfe5c0; }
+    .block.tool { background:#0b0d10; color:#9ed09e; font-size:0.78rem; margin-left:14px; padding:4px 8px; }
+    .block.rev  { background:var(--rev); }
+    .block.rev.ship { background:var(--ship); }
+    .label { color:var(--muted); font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px; }
+    .final { border:1px solid var(--accent); padding:12px; border-radius:8px; background:#101820; margin-top:14px; }
+    .final h3 { margin:0 0 6px; font-family: ui-sans-serif, system-ui, sans-serif; font-size:0.95rem; }
+    .badge { display:inline-block; padding:1px 7px; border-radius:10px; font-size:0.72rem; margin-left:6px; background:var(--border); }
+    .badge.ship { background:var(--ship); color:#a4e2bc; }
+    .badge.revise { background:var(--rev); color:#d8b4ec; }
+    .badge.max { background:var(--warn); color:#f0caa3; }
+    .warn { background:var(--warn); color:#f0caa3; padding:10px; border-radius:6px; }
+    .examples { color:var(--muted); font-size:0.78rem; margin-bottom:10px; }
+    .examples code { background:var(--panel); padding:2px 6px; border-radius:3px; cursor:pointer; }
+    .examples code:hover { border:1px solid var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Embr × Foundry · Planner → Executor → Reviewer</h1>
+    <span class="meta" id="meta">loading…</span>
+  </header>
+  <main>
+    <div class="examples">
+      Try:
+      <code class="ex">What is 17 * 23 plus the number of departments at Embr Corp?</code>
+      <code class="ex">Summarize Embr Corp's mission and stack in two sentences.</code>
+      <code class="ex">If headcount doubles, how many people would be at Embr Corp?</code>
+    </div>
+    <form id="form">
+      <input id="input" type="text" placeholder="Give the orchestrator a task…" autocomplete="off" />
+      <input id="iter" type="number" value="2" min="1" max="5" title="max iterations" />
+      <button type="submit" id="run">Run</button>
+    </form>
+    <div id="status"></div>
+    <div id="trace"></div>
+    <div id="finalWrap"></div>
+  </main>
+
+<script>
+const meta = document.getElementById('meta');
+const traceEl = document.getElementById('trace');
+const statusEl = document.getElementById('status');
+const finalWrap = document.getElementById('finalWrap');
+const runBtn = document.getElementById('run');
+
+async function refreshMeta() {
+  try {
+    const c = await (await fetch('/api/config')).json();
+    const n = c.agent_names || {};
+    meta.textContent = `model=${c.model} · auth=${c.auth_mode} · ${c.foundry_host || '?'} · agents=[${n.planner}, ${n.executor}, ${n.reviewer}]`
+      + (c.configured ? '' : ' · NOT CONFIGURED');
+  } catch (e) { meta.textContent = 'config error'; }
+}
+
+document.querySelectorAll('.ex').forEach(el => {
+  el.addEventListener('click', () => { document.getElementById('input').value = el.textContent; });
+});
+
+function escapeHtml(s) {
+  return (s ?? '').toString().replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function block(cls, label, text) {
+  return `<div class="block ${cls}"><div class="label">${escapeHtml(label)}</div>${escapeHtml(text)}</div>`;
+}
+
+function renderIteration(it) {
+  const i = it.iteration;
+  const planSteps = (it.plan?.steps || []).map((s, k) => `${k+1}. ${s}`).join('\n');
+
+  let stepsHtml = '';
+  for (const r of it.step_results || []) {
+    let toolHtml = '';
+    for (const t of r.tool_steps || []) {
+      toolHtml += `<div class="block tool">🔧 ${escapeHtml(t.tool)}(${escapeHtml(JSON.stringify(t.args))}) → ${escapeHtml(t.output)}</div>`;
+    }
+    stepsHtml += `<div class="block exec"><div class="label">executor · ${r.latency_ms}ms</div>↳ ${escapeHtml(r.step)}\n\n${escapeHtml(r.result || '(empty)')}</div>${toolHtml}`;
+  }
+
+  const review = it.review || {};
+  const verdict = review.verdict || 'revise';
+  const revCls = verdict === 'ship' ? 'rev ship' : 'rev';
+  const reviewHtml = `<div class="block ${revCls}"><div class="label">reviewer · ${verdict.toUpperCase()} · ${review.latency_ms}ms</div>reason: ${escapeHtml(review.reason || '')}\n\nproposed final answer:\n${escapeHtml(review.final_answer || '')}</div>`;
+
+  return `<section class="iter">
+    <h2>Iteration ${i}</h2>
+    ${block('plan', `planner · ${it.plan.latency_ms}ms`, planSteps || '(no steps)')}
+    ${stepsHtml}
+    ${reviewHtml}
+  </section>`;
+}
+
+document.getElementById('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const task = document.getElementById('input').value.trim();
+  const max = parseInt(document.getElementById('iter').value, 10) || 2;
+  if (!task) return;
+
+  traceEl.innerHTML = '';
+  finalWrap.innerHTML = '';
+  statusEl.innerHTML = `<div class="block">… running planner / executor / reviewer (this is synchronous in the request thread — long tasks may hit ingress timeouts) …</div>`;
+  runBtn.disabled = true;
+
+  try {
+    const resp = await fetch('/api/run', {
+      method: 'POST',
+      headers: {'content-type':'application/json'},
+      body: JSON.stringify({task, max_iterations: max}),
+    });
+    const data = await resp.json();
+    statusEl.innerHTML = '';
+    if (!resp.ok) {
+      finalWrap.innerHTML = `<div class="warn">run failed: ${escapeHtml(data.detail?.message || JSON.stringify(data))}</div>`;
+      return;
+    }
+    for (const it of data.iterations || []) {
+      traceEl.insertAdjacentHTML('beforeend', renderIteration(it));
+    }
+    const badgeCls = data.verdict === 'ship' ? 'ship' : (data.verdict === 'max-iterations' ? 'max' : 'revise');
+    finalWrap.innerHTML = `<div class="final">
+      <h3>Final answer <span class="badge ${badgeCls}">${escapeHtml(data.verdict)}</span> <span class="badge">${data.iteration_count} iter</span> <span class="badge">${data.latency_ms}ms</span></h3>
+      <div>${escapeHtml(data.final_answer || '(empty)')}</div>
+    </div>`;
+  } catch (err) {
+    statusEl.innerHTML = '';
+    finalWrap.innerHTML = `<div class="warn">request failed: ${escapeHtml(err.message)}</div>`;
+  } finally {
+    runBtn.disabled = false;
+  }
+});
+
+refreshMeta();
+</script>
+</body>
+</html>
